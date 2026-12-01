@@ -343,7 +343,7 @@ The `settings` fields are:
 - `getEvents`: boolean. Disable if this queue does not need to receive job events.
 - `sendEvents`: boolean. Disable if this worker does not need to send job events back to other queues.
 - `storeJobs`: boolean. Disable if this worker does not need to associate events with specific `Job` instances. This normally improves [memory usage](https://github.com/bee-queue/bee-queue/issues/54), as the storage of jobs is unnecessary for many use-cases.
-- `ensureScripts`: boolean. Ensure that the Lua scripts exist in redis before running any commands against redis.
+- `ensureScripts`: boolean. Ensure that the Lua scripts exist in redis before running any commands against redis. If Redis loses them later (it may empty its script cache when it restarts or fails over), the Queue loads them again when a script fails with `NOSCRIPT`, and runs that script once more.
 - `activateDelayedJobs`: boolean. Activate delayed jobs once they've passed their `delayUntil` timestamp. Note that this must be enabled on at least one `Queue` instance for the delayed retry strategies (`fixed` and `exponential`) - this will reactivate them after their computed delay.
 - `removeOnSuccess`: boolean. Enable to have this worker automatically remove its successfully completed jobs from Redis, so as to keep memory usage down.
 - `removeOnFailure`: boolean. Enable to have this worker automatically remove its failed jobs from Redis, so as to keep memory usage down. This will not remove jobs that are set to retry unless they fail all their retries.
@@ -914,7 +914,7 @@ Some of these could be worthwhile additions; please comment if you're interested
 
 ## Testing
 
-You'll need a local Redis server to run the tests. Note that running the tests may delete some keys in the form of `bq:test-*-*:*`.
+You'll need a local Redis server to run the tests. Note that running the tests may delete some keys in the form of `bq:test-*-*:*`. It also empties the server's Lua script cache (`SCRIPT FLUSH`).
 
 Alternatively, if you have Docker available, you can run tests or do forensic work in an ephemeral container with its own Redis server, e.g.:
 

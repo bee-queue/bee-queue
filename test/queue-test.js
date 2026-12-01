@@ -3,6 +3,7 @@ const url = require('url');
 
 const Queue = require('../lib/queue');
 const helpers = require('../lib/helpers');
+const lua = require('../lib/lua');
 const sinon = require('sinon');
 
 const {promisify} = require('promise-callbacks');
@@ -1296,6 +1297,178 @@ describe('Queue', (it) => {
           message: 'test error',
         }
       );
+    });
+  });
+
+  // Redis may empty its script cache when it restarts or fails over, and then answers EVALSHA
+  // with NOSCRIPT.
+  it.describe('Lost scripts', (it) => {
+    // SCRIPT FLUSH empties the script cache for every client of the test Redis, so this test
+    // runs serially: AVA runs a file's serial tests before the others.
+    it.serial(
+      'saves a job and checks for stalled jobs after SCRIPT FLUSH',
+      async (t) => {
+        const queue = t.context.makeQueue();
+        await queue.ready();
+
+        const client = await gclient;
+        await helpers.callAsync((done) => client.script('flush', done));
+
+        const [job, stalled] = await Promise.all([
+          queue.createJob({foo: 'bar'}).save(),
+          queue.checkStalledJobs(),
+        ]);
+
+        t.truthy(job.id);
+        t.is(stalled, 0);
+        t.is((await queue.checkHealth()).waiting, 1);
+        const shas = Object.values(lua.shas);
+        const exists = await helpers.callAsync((done) =>
+          client.script('exists', shas, done)
+        );
+        t.deepEqual(
+          exists,
+          shas.map(() => 1)
+        );
+        t.context.handleErrors(t);
+      }
+    );
+
+    // The SHA-1 of a random string: Redis has no script by this name.
+    const missingSha = '91ea7bce9a02621ada10e620f546467cad1a6b07';
+
+    // Makes Redis answer NOSCRIPT to the client's EVALSHA commands while `scripts.lost` is true,
+    // without emptying the script cache that the other tests use: it replaces the SHA-1 they
+    // send with missingSha. Unless `keepLost` is set, the first SCRIPT command, with which the
+    // queue loads its scripts again, sets `scripts.lost` back to false. `scripts.commands` lists
+    // the commands that the client sends.
+    function loseScripts(client, {keepLost = false} = {}) {
+      const scripts = {lost: true, commands: []};
+      const stub = sinon
+        .stub(client, 'internal_send_command')
+        .callsFake(function (commandObj) {
+          const command = commandObj.command.toUpperCase();
+          if (command === 'SCRIPT') {
+            scripts.commands.push(`SCRIPT ${commandObj.args[0].toUpperCase()}`);
+            if (!keepLost) scripts.lost = false;
+          } else {
+            scripts.commands.push(command);
+            if (command === 'EVALSHA' && scripts.lost) {
+              commandObj.args[0] = missingSha;
+            }
+          }
+          return stub.wrappedMethod.call(this, commandObj);
+        });
+      return scripts;
+    }
+
+    function count(commands, command) {
+      return commands.filter((sent) => sent === command).length;
+    }
+
+    // Loading the scripts sends one SCRIPT EXISTS per script.
+    const reloads = (commands) =>
+      count(commands, 'SCRIPT EXISTS') / Object.keys(lua.shas).length;
+
+    it('loads the scripts again once for the calls that find them missing together', async (t) => {
+      const queue = t.context.makeQueue();
+      await queue.ready();
+      const scripts = loseScripts(queue.client);
+
+      const [first, second, stalled] = await Promise.all([
+        queue.createJob({foo: 'bar'}).save(),
+        queue.createJob({foo: 'baz'}).save(),
+        queue.checkStalledJobs(),
+      ]);
+
+      t.truthy(first.id);
+      t.truthy(second.id);
+      t.not(first.id, second.id);
+      t.is(stalled, 0);
+      t.is(reloads(scripts.commands), 1);
+      // Each call ran its script once more after the reload.
+      t.is(count(scripts.commands, 'EVALSHA'), 6);
+      t.context.handleErrors(t);
+    });
+
+    it('loads the scripts again each time Redis loses them', async (t) => {
+      const queue = t.context.makeQueue();
+      await queue.ready();
+      const scripts = loseScripts(queue.client);
+
+      await queue.createJob({foo: 'bar'}).save();
+      scripts.lost = true;
+      await queue.createJob({foo: 'baz'}).save();
+
+      t.is(reloads(scripts.commands), 2);
+      t.is(count(scripts.commands, 'EVALSHA'), 4);
+      t.is((await queue.checkHealth()).waiting, 2);
+      t.context.handleErrors(t);
+    });
+
+    it('fails a call on any other error, without loading the scripts again', async (t) => {
+      const queue = t.context.makeQueue();
+      await queue.ready();
+      // What Redis answers after a restart, until it has loaded its data.
+      const loading = new Error(
+        'LOADING Redis is loading the dataset in memory'
+      );
+      loading.code = 'LOADING';
+      sinon.stub(queue.client, 'evalsha').yields(loading);
+      sinon.spy(queue.client, 'script');
+
+      const err = await t.throwsAsync(() =>
+        queue.createJob({foo: 'bar'}).save()
+      );
+
+      t.is(err, loading);
+      t.true(queue.client.evalsha.calledOnce);
+      t.true(queue.client.script.notCalled);
+      t.context.handleErrors(t);
+    });
+
+    it('runs a script only once more: a second NOSCRIPT fails the call', async (t) => {
+      const queue = t.context.makeQueue();
+      await queue.ready();
+      const scripts = loseScripts(queue.client, {keepLost: true});
+
+      const err = await t.throwsAsync(() =>
+        queue.createJob({foo: 'bar'}).save()
+      );
+
+      t.is(err.code, 'NOSCRIPT');
+      t.is(reloads(scripts.commands), 1);
+      t.is(count(scripts.commands, 'EVALSHA'), 2);
+      t.context.handleErrors(t);
+    });
+
+    it('saveAll waits for the saves that it runs again', async (t) => {
+      const queue = t.context.makeQueue({
+        getEvents: false,
+        sendEvents: false,
+        storeJobs: false,
+      });
+      await queue.ready();
+      const scripts = loseScripts(queue.client);
+      const jobs = [
+        queue.createJob({foo: 'bar'}),
+        queue.createJob({foo: 'baz'}),
+      ];
+
+      const errors = await queue.saveAll(jobs);
+
+      t.is(errors.size, 0);
+      // A job gets its ID once its save has run.
+      t.truthy(jobs[0].id);
+      t.truthy(jobs[1].id);
+      t.is(reloads(scripts.commands), 1);
+      t.is(count(scripts.commands, 'EVALSHA'), 4);
+      const saved = await Promise.all(jobs.map((job) => queue.getJob(job.id)));
+      t.deepEqual(
+        saved.map((job) => job.data),
+        [{foo: 'bar'}, {foo: 'baz'}]
+      );
+      t.context.handleErrors(t);
     });
   });
 
