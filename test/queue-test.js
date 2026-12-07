@@ -2383,6 +2383,70 @@ describe('Queue', (it) => {
 
       await helpers.waitOn(queue, 'succeeded', true);
     });
+
+    it('processes jobs when its first stalled job check fails', async (t) => {
+      t.timeout(5000, 'the worker did not start');
+
+      const queue = t.context.makeQueue({
+        redis: {
+          // Reconnect after 1 millisecond.
+          retryStrategy: () => 1,
+          url: redisUrl,
+        },
+      });
+
+      await queue.ready();
+
+      // Lose the connection once the check has been sent, so that it fails.
+      const stub = sinon
+        .stub(queue.client, 'internal_send_command')
+        .callsFake(function (commandObj) {
+          const result = stub.wrappedMethod.call(this, commandObj);
+          if (commandObj.args.includes(queue.toKey('stallBlock'))) {
+            stub.restore();
+            this.stream.destroy();
+          }
+          return result;
+        });
+
+      const errored = helpers.waitOn(queue, 'error');
+      queue.process(async () => {});
+
+      // The failed check is reported.
+      const err = await errored;
+      t.true(redis.isAbortError(err));
+      t.is(err.command, 'EVALSHA');
+      t.throws(t.context.consumeError, {is: err});
+
+      // And the worker processes a job saved afterwards.
+      const succeeded = helpers.waitOn(queue, 'succeeded', true);
+      const job = await queue.createJob({foo: 'bar'}).save();
+      t.is((await succeeded).id, job.id);
+    });
+
+    it('does not process jobs when it fails to connect', async (t) => {
+      const queue = t.context.makeQueue({
+        getEvents: false,
+        redis: {url: 'redis://fakedomain.example.com'},
+      });
+      const getNextJob = sinon.spy(queue, '_getNextJob');
+
+      queue.process(async () => {});
+
+      const err = await t.throwsAsync(() => queue.ready(), {
+        code: 'ENOTFOUND',
+      });
+      await helpers.delay(10);
+
+      // The first stalled job check fails with the connection error, which is
+      // reported once. Every command would fail the same way, so the worker
+      // does not start: it would only spin.
+      t.throws(t.context.consumeError, {is: err});
+      t.context.handleErrors(t);
+      t.false(getNextJob.called);
+
+      await t.throwsAsync(() => queue.close(), {is: err});
+    });
   });
 
   it.describe('Pubsub events', (it) => {
